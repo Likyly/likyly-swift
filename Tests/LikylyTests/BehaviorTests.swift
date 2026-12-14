@@ -31,7 +31,7 @@ final class BehaviorTests: XCTestCase {
     func testEventWithEventIdIsRetried() async throws {
         let transport = ScriptedTransport([.init(status: 503, body: ["detail": "down"]), .init(status: 200, body: recorded)])
         let sleeps = Sleeps()
-        let likyly = try makeClient(transport, sleeps: sleeps)
+        let likyly = try makeClient(transport, sleeps: sleeps, circuitBreaker: false) // the breaker sends an event once
         try await likyly.events.purchase(EventInput(itemId: "A", userId: "u", eventId: "purchase_1_A"))
         XCTAssertEqual(transport.count, 2)
         XCTAssertEqual(sleeps.values, [0.5])
@@ -40,7 +40,7 @@ final class BehaviorTests: XCTestCase {
     func testRateLimitIsRetriedAfterRetryAfterEvenForEvents() async throws {
         let transport = ScriptedTransport([.init(status: 429, headers: ["Retry-After": "3"], body: ["detail": "slow down"]), .init(status: 200, body: recorded)])
         let sleeps = Sleeps()
-        let likyly = try makeClient(transport, sleeps: sleeps)
+        let likyly = try makeClient(transport, sleeps: sleeps, circuitBreaker: false)
         try await likyly.events.click(EventInput(itemId: "A", sessionId: "s"))
         XCTAssertEqual(sleeps.values, [3])
         XCTAssertEqual(transport.count, 2)
@@ -49,7 +49,7 @@ final class BehaviorTests: XCTestCase {
     func testDroppedConnectionIsANetworkErrorAndRetriedForReads() async throws {
         let transport = ScriptedTransport([.init(status: 0, error: URLError(.networkConnectionLost)), .init(status: 200, body: ok)])
         let likyly = try makeClient(transport)
-        let result = try await likyly.recommend("home")
+        let result = try await likyly.recommendations.popular() // not a guarded call: retried
         XCTAssertEqual(result.items.map(\.itemId), ["A"])
         XCTAssertEqual(transport.count, 2)
     }
@@ -77,6 +77,17 @@ final class BehaviorTests: XCTestCase {
         await likyly.clearRecommendationCache()
         _ = try await likyly.recommend("home", context: PlacementContext(itemId: "A"))
         XCTAssertEqual(transport.count, 3)
+    }
+
+    func testProductsOtherBlocksShowAreSentAndCachedApart() async throws {
+        let transport = ScriptedTransport([.init(status: 200, body: ok)])
+        let likyly = try makeClient(transport, cache: RecommendCacheOptions())
+        _ = try await likyly.recommend("home", context: PlacementContext(itemId: "A", cartItemIds: ["C"], excludeItemIds: ["B"]))
+        let context = (bodyJSON(transport.requests[0]) as? [String: Any])?["context"] as? [String: Any]
+        XCTAssertEqual(context?["cart_item_ids"] as? [String], ["C"])
+        XCTAssertEqual(context?["exclude_item_ids"] as? [String], ["B"])
+        _ = try await likyly.recommend("home", context: PlacementContext(itemId: "A", cartItemIds: ["C"], excludeItemIds: ["B", "D"]))
+        XCTAssertEqual(transport.count, 2, "another block's products change the answer: never served from the cache")
     }
 
     func testCacheExpires() async throws {
